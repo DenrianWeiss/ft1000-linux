@@ -2,9 +2,23 @@
 
 For those who have cursed SPARC64 devices from legacy supercomputer
 
+## About the platform
+
+Galaxy FT-1000 series is a set of cursed chips based on UltraSPARC T2 and AMBA bus, due to its strange nature, mainline linux wont work directly on it, and its original vendor system is a lost media.
+
 ## What works
 
-Tested on FT-1000/FT-1000a platform
+Tested on FT-1000/FT-1000a platform:
+
+- USB
+- SATA
+- Display
+
+## What doesn't
+
+- LDOM (yes these chips actually supports LDOM, they ported LDOM drivers to linux, but we dont have it here)
+
+## Usage
 
 Apply patches in `series` order to clean Linux 7.3.
 
