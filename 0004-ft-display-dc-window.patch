@@ -1,0 +1,55 @@
+--- a/drivers/video/fbdev/ft1000a-vivantefb.c
++++ b/drivers/video/fbdev/ft1000a-vivantefb.c
+@@ -19,6 +19,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
++#include <linux/string.h>
+ 
+ #define FT_VIVANTE_NAME			"vivantefb"
+ #define FT_VIVANTE_XRES			1024
+@@ -218,6 +219,7 @@
+ 	struct fb_info **managed_info;
+ 	struct fb_info *info;
+ 	struct resource *res;
++	resource_size_t regs_start, regs_size;
+ 	int ret;
+ 
+ 	dev_info(dev, "FBDBG probe enter enable=%d fixed_mmio=%d\n",
+@@ -290,14 +292,33 @@
+ 	info->screen_base = par->fb_virt;
+ 	info->fix.smem_start = par->fb_dma;
+ 
+-	dev_info(dev, "FBDBG MMIO resource lookup begin\n");
++	dev_info(dev, "FBDBG MMIO resource lookup begin node=%pOF component=%s parent=%pOF\n",
++		 dev->of_node, dev->of_node->full_name, dev->of_node->parent);
+ 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+ 	if (res) {
+ 		dev_info(dev, "FBDBG MMIO resource %pr\n", res);
+ 		if (resource_size(res) < 0x1600)
+ 			return -EINVAL;
+-		dev_info(dev, "FBDBG ioremap begin\n");
+-		par->regs = ioremap(res->start, resource_size(res));
++		regs_start = res->start;
++		regs_size = resource_size(res);
++		/*
++		 * This observed FT PROM node describes the GPU window, while
++		 * the vendor vivantefb uses the separate DC window. Match the
++		 * exact node and resource; never infer a display on other models.
++		 * SPARC full_name stores the path component, not the full path.
++		 * The FT parent and explicit enable were checked above.
++		 */
++		if (!strcmp(dev->of_node->full_name,
++			    "display@20") &&
++		    res->start == 0x8d00000000ULL &&
++		    res->end == 0x8d000fffffULL) {
++			regs_start = FT_VIVANTE_FALLBACK_REGS;
++			regs_size = FT_VIVANTE_FALLBACK_REGS_SIZE;
++			dev_info(dev, "FBDBG matched FT display GPU-window quirk; using vendor DC window\n");
++		}
++		dev_info(dev, "FBDBG ioremap begin base=%pa size=%pa\n",
++			 &regs_start, &regs_size);
++		par->regs = ioremap(regs_start, regs_size);
+ 		dev_info(dev, "FBDBG ioremap done success=%d\n", !!par->regs);
+ 		if (!par->regs)
+ 			return -ENOMEM;

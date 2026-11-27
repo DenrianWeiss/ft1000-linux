@@ -1,0 +1,1253 @@
+--- a/arch/sparc/kernel/of_device_64.c
++++ b/arch/sparc/kernel/of_device_64.c
+@@ -174,6 +174,40 @@
+ }
+ 
+ #define of_bus_fhc_count_cells of_bus_sbus_count_cells
++
++/*
++ * FT sun4v AMBA bus translator.
++ *
++ * The vendor kernel carries an "amba" OF bus type for the FT integrated
++ * device root. Its recovered callbacks force two address cells, two size
++ * cells, default mapping, and memory-resource flags.
++ */
++static int of_bus_amba_match(struct device_node *np)
++{
++	return of_node_name_eq(np, "amba") ||
++	       of_device_is_compatible(np, "FT,sun4v-amba");
++}
++
++static void of_bus_amba_count_cells(struct device_node *child,
++				    int *addrc, int *sizec)
++{
++	if (addrc)
++		*addrc = 2;
++	if (sizec)
++		*sizec = 2;
++}
++
++#define of_bus_amba_get_flags of_bus_default_get_flags
++
++static int of_bus_amba_map(u32 *addr, const u32 *range, int na, int ns, int pna)
++{
++	/*
++	 * FT AMBA children use one-cell "reg" values as device numbers and
++	 * put the real MMIO address in "assigned-addresses". Treat those
++	 * addresses as already translated into the parent address space.
++	 */
++	return 0;
++}
+ 
+ /*
+  * Array of bus specific translators
+@@ -216,6 +250,15 @@
+ 		.map = of_bus_default_map,
+ 		.get_flags = of_bus_default_get_flags,
+ 	},
++	/* FT sun4v AMBA */
++	{
++		.name = "amba",
++		.addr_prop_name = "assigned-addresses",
++		.match = of_bus_amba_match,
++		.count_cells = of_bus_amba_count_cells,
++		.map = of_bus_amba_map,
++		.get_flags = of_bus_amba_get_flags,
++	},
+ 	/* Default */
+ 	{
+ 		.name = "default",
+--- a/arch/sparc/kernel/pci_sun4v.c
++++ b/arch/sparc/kernel/pci_sun4v.c
+@@ -1238,8 +1238,10 @@
+ 	u32 devhandle;
+ 	int i, err = -ENODEV;
+ 	static bool hv_atu = true;
++	bool ft_amba;
+ 
+ 	dp = op->dev.of_node;
++	ft_amba = of_device_is_compatible(dp, "FT,sun4v-amba");
+ 
+ 	if (!hvapi_negotiated++) {
+ 		for (i = 0; i < ARRAY_SIZE(vpci_versions); i++) {
+@@ -1308,7 +1310,7 @@
+ 
+ 	pbm->iommu = iommu;
+ 	iommu->atu = NULL;
+-	if (hv_atu) {
++	if (hv_atu && !ft_amba) {
+ 		atu = kzalloc_obj(*atu);
+ 		if (!atu)
+ 			pr_err(PFX "Could not allocate atu\n");
+@@ -1316,7 +1318,28 @@
+ 			iommu->atu = atu;
+ 	}
+ 
+-	err = pci_sun4v_pbm_init(pbm, op, devhandle);
++	if (ft_amba) {
++		/* FT's integrated bus uses the sun4v IOMMU hypercalls with
++		 * its own device handle (0x400 on the recovered board).
++		 * Never scan it as PCI or reuse the PCI bus's DMA aperture.
++		 */
++		pbm->op = op;
++		pbm->name = dp->full_name;
++		pbm->devhandle = devhandle;
++		pbm->numa_node = of_node_to_nid(dp);
++		err = pci_sun4v_iommu_init(pbm);
++		if (!err) {
++			op->dev.archdata.iommu = iommu;
++			op->dev.archdata.host_controller = pbm;
++			op->dev.archdata.numa_node = pbm->numa_node;
++			op->dev.dma_ops = &sun4v_dma_ops;
++			of_propagate_archdata(op);
++			dev_info(&op->dev, "FT AMBA sun4v DMA domain initialized, handle %#x\n",
++				 devhandle);
++		}
++	} else {
++		err = pci_sun4v_pbm_init(pbm, op, devhandle);
++	}
+ 	if (err)
+ 		goto out_free_iommu;
+ 
+@@ -1336,6 +1359,9 @@
+ }
+ 
+ static const struct of_device_id pci_sun4v_match[] = {
++#if IS_ENABLED(CONFIG_FT_SUN4V_AMBA)
++	{ .compatible = "FT,sun4v-amba" },
++#endif
+ 	{
+ 		.name = "pci",
+ 		.compatible = "SUNW,sun4v-pci",
+--- a/arch/sparc/kernel/prom_64.c
++++ b/arch/sparc/kernel/prom_64.c
+@@ -306,6 +306,14 @@
+ 	}
+ }
+ 
++static bool __init sparc_is_sun4v_virtual_bus(const struct device_node *dp)
++{
++	return of_node_name_eq(dp, "virtual-devices") ||
++	       of_node_name_eq(dp, "niu") ||
++	       of_node_is_type(dp, "virtual-devices") ||
++	       of_device_is_compatible(dp, "FT,sun4v-amba");
++}
++
+ static void __init __build_path_component(struct device_node *dp, char *tmp_buf)
+ {
+ 	struct device_node *parent = dp->parent;
+@@ -341,7 +349,7 @@
+ 			ieee1394_path_component(dp, tmp_buf);
+ 			return;
+ 		}
+-		if (of_node_is_type(parent, "virtual-devices")) {
++		if (sparc_is_sun4v_virtual_bus(parent)) {
+ 			vdev_path_component(dp, tmp_buf);
+ 			return;
+ 		}
+--- a/arch/sparc/kernel/prom_irqtrans.c
++++ b/arch/sparc/kernel/prom_irqtrans.c
+@@ -781,6 +781,14 @@
+ };
+ #endif
+ 
++static bool __init sparc_is_sun4v_virtual_bus(const struct device_node *dp)
++{
++	return of_node_name_eq(dp, "virtual-devices") ||
++	       of_node_name_eq(dp, "niu") ||
++	       of_node_is_type(dp, "virtual-devices") ||
++	       of_device_is_compatible(dp, "FT,sun4v-amba");
++}
++
+ static unsigned int sun4v_vdev_irq_build(struct device_node *dp,
+ 					 unsigned int devino,
+ 					 void *_data)
+@@ -836,8 +844,7 @@
+ 		central_irq_trans_init(dp);
+ 		return;
+ 	}
+-	if (of_node_name_eq(dp, "virtual-devices") ||
+-	    of_node_name_eq(dp, "niu")) {
++	if (sparc_is_sun4v_virtual_bus(dp)) {
+ 		sun4v_vdev_irq_trans_init(dp);
+ 		return;
+ 	}
+--- a/arch/sparc/kernel/vio.c
++++ b/arch/sparc/kernel/vio.c
+@@ -299,7 +299,10 @@
+ 	int err, tlen, clen;
+ 	const u64 *id, *cfg_handle;
+ 
+-	type = mdesc_get_property(hp, mp, "device-type", &tlen);
++	/* sun4v virtual-channel ports identify their service separately. */
++	type = mdesc_get_property(hp, mp, "vldc-svc-name", &tlen);
++	if (!type || tlen != sizeof("hvctl") || memcmp(type, "hvctl", sizeof("hvctl")))
++		type = mdesc_get_property(hp, mp, "device-type", &tlen);
+ 	if (!type) {
+ 		type = mdesc_get_property(hp, mp, "name", &tlen);
+ 		if (!type) {
+--- a/drivers/ata/Kconfig
++++ b/drivers/ata/Kconfig
+@@ -160,6 +160,15 @@
+ 
+ 	  If unsure, say N.
+ 
++config SATA_AHCI_FT_AMBA
++	tristate "FT AMBA AHCI SATA wrapper"
++	depends on SATA_AHCI_PLATFORM && OF && FT_SUN4V_AMBA
++	select SATA_HOST
++	help
++	  The FT-1000A vendor kernel exposes its onboard AHCI controller as
++	  "ahci-amba". Enable this to bind that node name and hand the device
++	  off to the upstream AHCI platform core.
++
+ config AHCI_BRCM
+ 	tristate "Broadcom AHCI SATA support"
+ 	depends on ARCH_BRCMSTB || BMIPS_GENERIC || ARCH_BCM_NSP || \
+--- a/drivers/ata/Makefile
++++ b/drivers/ata/Makefile
+@@ -9,6 +9,7 @@
+ obj-$(CONFIG_SATA_ACARD_AHCI)	+= acard-ahci.o libahci.o
+ obj-$(CONFIG_SATA_AHCI_SEATTLE)	+= ahci_seattle.o libahci.o libahci_platform.o
+ obj-$(CONFIG_SATA_AHCI_PLATFORM) += ahci_platform.o libahci.o libahci_platform.o
++obj-$(CONFIG_SATA_AHCI_FT_AMBA)	+= ahci_ft_amba.o libahci.o libahci_platform.o
+ obj-$(CONFIG_SATA_FSL)		+= sata_fsl.o
+ obj-$(CONFIG_SATA_GEMINI)	+= sata_gemini.o
+ obj-$(CONFIG_SATA_INIC162X)	+= sata_inic162x.o
+--- /dev/null
++++ b/drivers/ata/ahci_ft_amba.c
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * FT AMBA AHCI wrapper.
++ *
++ * Keep this deliberately small: the vendor kernel advertises the SATA
++ * controller as "ahci-amba", and the recovered symbol surface indicates
++ * it is still an AHCI controller. Bind the vendor node name and reuse the
++ * upstream AHCI platform core unchanged.
++ */
++
++#include <linux/device.h>
++#include <linux/libata.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_device.h>
++#include <linux/platform_device.h>
++#include <linux/pm.h>
++
++#include <linux/ahci_platform.h>
++
++#include "ahci.h"
++
++#define DRV_NAME "ahci-amba"
++
++static const struct ata_port_info ft_amba_ahci_port_info = {
++	.flags		= AHCI_FLAG_COMMON,
++	.pio_mask	= ATA_PIO4,
++	.udma_mask	= ATA_UDMA6,
++	.port_ops	= &ahci_platform_ops,
++};
++
++static const struct scsi_host_template ft_amba_ahci_sht = {
++	AHCI_SHT(DRV_NAME),
++};
++
++static int ft_amba_ahci_probe(struct platform_device *pdev)
++{
++	struct ahci_host_priv *hpriv;
++	struct device_node *np = pdev->dev.of_node;
++	int ret;
++
++	if (!np || !np->parent ||
++	    !of_device_is_compatible(np->parent, "FT,sun4v-amba"))
++		return -ENODEV;
++
++	if (!pdev->dev.archdata.iommu)
++		return -EPROBE_DEFER;
++
++	hpriv = ahci_platform_get_resources(pdev, AHCI_PLATFORM_GET_RESETS);
++	if (IS_ERR(hpriv))
++		return PTR_ERR(hpriv);
++
++	ret = ahci_platform_enable_resources(hpriv);
++	if (ret)
++		return ret;
++
++	ret = ahci_platform_init_host(pdev, hpriv, &ft_amba_ahci_port_info,
++				      &ft_amba_ahci_sht);
++	if (ret)
++		ahci_platform_disable_resources(hpriv);
++	else
++		dev_info(&pdev->dev, "initialized FT AMBA AHCI host\n");
++
++	return ret;
++}
++
++static SIMPLE_DEV_PM_OPS(ft_amba_ahci_pm_ops, ahci_platform_suspend,
++			 ahci_platform_resume);
++
++static const struct of_device_id ft_amba_ahci_of_match[] = {
++	{ .name = "ahci-amba" },
++	{ .compatible = "ft,ahci-amba" },
++	{ .compatible = "ahci-amba" },
++	{ .type = "sata", .compatible = "ahci" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ft_amba_ahci_of_match);
++
++static const struct platform_device_id ft_amba_ahci_platform_ids[] = {
++	{ DRV_NAME, 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(platform, ft_amba_ahci_platform_ids);
++
++static struct platform_driver ft_amba_ahci_driver = {
++	.probe = ft_amba_ahci_probe,
++	.remove = ata_platform_remove_one,
++	.shutdown = ahci_platform_shutdown,
++	.id_table = ft_amba_ahci_platform_ids,
++	.driver = {
++		.name = DRV_NAME,
++		.of_match_table = ft_amba_ahci_of_match,
++		.pm = &ft_amba_ahci_pm_ops,
++	},
++};
++module_platform_driver(ft_amba_ahci_driver);
++
++MODULE_DESCRIPTION("FT AMBA AHCI wrapper");
++MODULE_LICENSE("GPL");
+--- a/drivers/bus/Kconfig
++++ b/drivers/bus/Kconfig
+@@ -247,6 +247,15 @@
+ 	  configuration. Allows to adjust the priorities of all master
+ 	  peripherals.
+ 
++config FT_SUN4V_AMBA
++	bool "FT sun4v virtual AMBA root"
++	depends on SPARC64 && OF && PCI
++	help
++	  The Galaxy FT-1000A vendor kernel exposes a virtual bus root with
++	  the compatible string "FT,sun4v-amba". Enable this to populate that
++	  node's children as ordinary OF platform devices so individual
++	  wrapper drivers can bind them on a modern kernel.
++
+ source "drivers/bus/fsl-mc/Kconfig"
+ source "drivers/bus/mhi/Kconfig"
+ 
+--- a/drivers/bus/Makefile
++++ b/drivers/bus/Makefile
+@@ -39,6 +39,7 @@
+ obj-$(CONFIG_VEXPRESS_CONFIG)	+= vexpress-config.o
+ 
+ obj-$(CONFIG_DA8XX_MSTPRI)	+= da8xx-mstpri.o
++obj-$(CONFIG_FT_SUN4V_AMBA)	+= ft-sun4v-amba.o
+ 
+ # MHI
+ obj-y				+= mhi/
+--- /dev/null
++++ b/drivers/bus/ft-sun4v-amba.c
+@@ -0,0 +1,147 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * FT sun4v virtual AMBA root-bus glue.
++ *
++ * The FT-1000A vendor kernel roots board-integrated devices under a
++ * "FT,sun4v-amba" OF node. Modern upstream does not know about that
++ * virtual bus. Populate its children as normal OF platform devices, while
++ * preserving the vendor node name as the platform bus ID so sparse PROM
++ * nodes without a "compatible" property can still bind wrapper drivers.
++ */
++
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++
++static const struct of_device_id ft_sun4v_amba_of_match[] = {
++	{ .compatible = "FT,sun4v-amba" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ft_sun4v_amba_of_match);
++
++static bool ft_sun4v_amba_child_is_network(struct device_node *np)
++{
++	return of_node_is_type(np, "network") &&
++	       of_device_is_compatible(np, "eth");
++}
++
++static void ft_sun4v_amba_fixup_child(struct platform_device *pdev)
++{
++	int i;
++
++	/*
++	 * FT firmware exposes network@9/network@b with a single unnamed
++	 * interrupt. The upstream STMMAC platform helper looks up the MAC IRQ
++	 * by the resource name "macirq". Keep the fixup local to FT AMBA
++	 * children instead of relaxing STMMAC's generic resource handling.
++	 */
++	if (!pdev->dev.of_node ||
++	    !ft_sun4v_amba_child_is_network(pdev->dev.of_node))
++		return;
++
++	for (i = 0; i < pdev->num_resources; i++) {
++		struct resource *res = &pdev->resource[i];
++
++		if (resource_type(res) == IORESOURCE_IRQ && !res->name) {
++			res->name = "macirq";
++			dev_info(&pdev->dev, "named FT AMBA network IRQ %d as macirq\n",
++				 (int)res->start);
++			return;
++		}
++	}
++}
++
++static int ft_sun4v_amba_populate_node(struct device_node *root,
++				       struct device *parent)
++{
++	struct device_node *child;
++	int created = 0;
++	int existing = 0;
++
++	if (!parent || !parent->archdata.iommu)
++		return -EPROBE_DEFER;
++
++	for_each_available_child_of_node(root, child) {
++		struct platform_device *pdev;
++		const char *bus_id = NULL;
++
++		pdev = of_find_device_by_node(child);
++		if (pdev) {
++			ft_sun4v_amba_fixup_child(pdev);
++			existing++;
++			put_device(&pdev->dev);
++			continue;
++		}
++
++		/* Use OF-generated unique names: boards can contain two network
++		 * or UART nodes. Wrappers also match sparse PROM node names.
++		 */
++		pdev = of_platform_device_create(child, bus_id, parent);
++		if (pdev) {
++			ft_sun4v_amba_fixup_child(pdev);
++			created++;
++		}
++	}
++
++	pr_info("FT sun4v AMBA: created %d child device(s), found %d existing from %pOF\n",
++		created, existing, root);
++
++	return 0;
++}
++
++static int ft_sun4v_amba_probe(struct platform_device *pdev)
++{
++	return ft_sun4v_amba_populate_node(pdev->dev.of_node, &pdev->dev);
++}
++
++static struct platform_driver ft_sun4v_amba_driver = {
++	.probe = ft_sun4v_amba_probe,
++	.driver = {
++		.name = "ft-sun4v-amba",
++		.of_match_table = ft_sun4v_amba_of_match,
++	},
++};
++
++static int __init ft_sun4v_amba_init(void)
++{
++	struct device_node *np;
++	int ret;
++
++	ret = platform_driver_register(&ft_sun4v_amba_driver);
++	if (ret)
++		return ret;
++
++	for_each_matching_node(np, ft_sun4v_amba_of_match) {
++		struct platform_device *root_pdev;
++
++		root_pdev = of_find_device_by_node(np);
++		if (root_pdev) {
++			ft_sun4v_amba_populate_node(np, &root_pdev->dev);
++			put_device(&root_pdev->dev);
++			continue;
++		}
++
++		/*
++		 * If generic OF population did not instantiate /amba@400,
++		 * create it now. The registered driver will then probe and
++		 * populate children with a real parent so SPARC resource
++		 * translation can use assigned-addresses correctly.
++		 */
++		root_pdev = of_platform_device_create(np, "ft-sun4v-amba", NULL);
++		/* Creation's reference belongs to the registered device. */
++	}
++
++	return 0;
++}
++module_init(ft_sun4v_amba_init);
++
++static void __exit ft_sun4v_amba_exit(void)
++{
++	platform_driver_unregister(&ft_sun4v_amba_driver);
++}
++module_exit(ft_sun4v_amba_exit);
++
++MODULE_DESCRIPTION("FT sun4v AMBA root-bus glue");
++MODULE_LICENSE("GPL");
+--- a/drivers/net/ethernet/intel/e1000e/netdev.c
++++ b/drivers/net/ethernet/intel/e1000e/netdev.c
+@@ -23,6 +23,7 @@
+ #include <linux/smp.h>
+ #include <linux/pm_qos.h>
+ #include <linux/pm_runtime.h>
++#include <linux/of.h>
+ #include <linux/prefetch.h>
+ #include <linux/suspend.h>
+ #include <linux/dmi.h>
+@@ -37,6 +38,33 @@
+ static int debug = -1;
+ module_param(debug, int, 0);
+ MODULE_PARM_DESC(debug, "Debug level (0=none,...,16=all)");
++
++static bool e1000e_ft1000a_allow_bad_nvm_checksum(struct pci_dev *pdev)
++{
++#if IS_ENABLED(CONFIG_OF)
++	struct device_node *amba;
++
++	/*
++	 * The Galaxy FT-1000A exposes two Intel 82574L PCIe NICs whose NVM
++	 * checksum fails validation on the modern e1000e driver, preventing
++	 * any Ethernet netdev from registering. Scope the workaround to this
++	 * board by requiring the FT AMBA firmware root as well as the observed
++	 * 82574L PCI IDs. Do not weaken checksum validation for ordinary
++	 * systems using the same driver.
++	 */
++	if (pdev->vendor != PCI_VENDOR_ID_INTEL || pdev->device != 0x10d3 ||
++	    pdev->subsystem_vendor != PCI_VENDOR_ID_INTEL ||
++	    pdev->subsystem_device != 0x0000)
++		return false;
++
++	amba = of_find_compatible_node(NULL, NULL, "FT,sun4v-amba");
++	of_node_put(amba);
++
++	return amba != NULL;
++#else
++	return false;
++#endif
++}
+ 
+ static const struct e1000_info *e1000_info_tbl[] = {
+ 	[board_82571]		= &e1000_82571_info,
+@@ -7597,6 +7625,11 @@
+ 		if (e1000_validate_nvm_checksum(&adapter->hw) >= 0)
+ 			break;
+ 		if (i == 2) {
++			if (e1000e_ft1000a_allow_bad_nvm_checksum(pdev)) {
++				dev_warn(&pdev->dev,
++					 "ignoring invalid NVM checksum on FT-1000A 82574L\n");
++				break;
++			}
+ 			dev_err(&pdev->dev, "The NVM Checksum Is Not Valid\n");
+ 			err = -EIO;
+ 			goto err_eeprom;
+--- a/drivers/net/ethernet/stmicro/stmmac/dwmac-generic.c
++++ b/drivers/net/ethernet/stmicro/stmmac/dwmac-generic.c
+@@ -11,10 +11,110 @@
+ 
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/of_net.h>
++#include <linux/phy.h>
+ #include <linux/platform_device.h>
+ 
+ #include "stmmac.h"
+ #include "stmmac_platform.h"
++
++static char *ft_amba_phy_mode = "gmii";
++module_param_named(ft_amba_phy_mode, ft_amba_phy_mode, charp, 0644);
++MODULE_PARM_DESC(ft_amba_phy_mode,
++		 "PHY interface mode for sparse FT AMBA network nodes");
++
++static bool dwmac_generic_is_ft_amba_eth(struct platform_device *pdev)
++{
++	struct device_node *np = pdev->dev.of_node;
++	const char *device_type;
++
++	if (!np || !np->parent ||
++	    !of_device_is_compatible(np->parent, "FT,sun4v-amba") ||
++	    !of_device_is_compatible(np, "eth"))
++		return false;
++
++	if (of_property_read_string(np, "device_type", &device_type))
++		return false;
++
++	return !strcmp(device_type, "network");
++}
++
++static phy_interface_t dwmac_generic_ft_phy_mode(void)
++{
++	if (!strcmp(ft_amba_phy_mode, "mii"))
++		return PHY_INTERFACE_MODE_MII;
++	if (!strcmp(ft_amba_phy_mode, "gmii"))
++		return PHY_INTERFACE_MODE_GMII;
++	if (!strcmp(ft_amba_phy_mode, "rgmii"))
++		return PHY_INTERFACE_MODE_RGMII;
++	if (!strcmp(ft_amba_phy_mode, "rgmii-id"))
++		return PHY_INTERFACE_MODE_RGMII_ID;
++	if (!strcmp(ft_amba_phy_mode, "rgmii-rxid"))
++		return PHY_INTERFACE_MODE_RGMII_RXID;
++	if (!strcmp(ft_amba_phy_mode, "rgmii-txid"))
++		return PHY_INTERFACE_MODE_RGMII_TXID;
++	if (!strcmp(ft_amba_phy_mode, "sgmii"))
++		return PHY_INTERFACE_MODE_SGMII;
++	if (!strcmp(ft_amba_phy_mode, "1000base-x"))
++		return PHY_INTERFACE_MODE_1000BASEX;
++
++	return PHY_INTERFACE_MODE_GMII;
++}
++
++static struct plat_stmmacenet_data *
++dwmac_generic_ft_amba_config(struct platform_device *pdev, u8 *mac)
++{
++	struct plat_stmmacenet_data *plat;
++	u32 reg;
++	int ret;
++
++	plat = stmmac_plat_dat_alloc(&pdev->dev);
++	if (!plat)
++		return ERR_PTR(-ENOMEM);
++
++	ret = of_get_mac_address(pdev->dev.of_node, mac);
++	if (ret) {
++		if (ret == -EPROBE_DEFER)
++			return ERR_PTR(ret);
++		eth_zero_addr(mac);
++	}
++
++	if (of_property_read_u32(pdev->dev.of_node, "reg", &reg))
++		reg = pdev->id >= 0 ? pdev->id : 0;
++
++	plat->bus_id = reg;
++	plat->phy_addr = -1;
++	plat->phy_interface = dwmac_generic_ft_phy_mode();
++	/* Vendor stmmac_mdio_read/write leave GMII CR bits [5:2] zero.
++	 * Sparse PROM nodes have no CSR clock provider for auto-selection.
++	 */
++	plat->clk_csr = STMMAC_CSR_60_100M;
++	if (of_property_read_u32(pdev->dev.of_node, "snps,clk-csr",
++				 &plat->clk_csr))
++		of_property_read_u32(pdev->dev.of_node, "clk_csr",
++				     &plat->clk_csr);
++	plat->core_type = DWMAC_CORE_GMAC;
++	plat->dma_cfg->pbl = DEFAULT_DMA_PBL;
++	plat->multicast_filter_bins = HASH_TABLE_SIZE;
++	plat->unicast_filter_entries = 1;
++	plat->maxmtu = JUMBO_LEN;
++	of_property_read_u32(pdev->dev.of_node, "max-frame-size",
++			     &plat->maxmtu);
++
++	plat->mdio_bus_data = devm_kzalloc(&pdev->dev,
++					    sizeof(*plat->mdio_bus_data),
++					    GFP_KERNEL);
++	if (!plat->mdio_bus_data)
++		return ERR_PTR(-ENOMEM);
++
++	plat->mdio_bus_data->needs_reset = true;
++
++	dev_info(&pdev->dev,
++		 "using FT AMBA sparse network defaults: phy-mode=%s bus-id=%d\n",
++		 phy_modes(plat->phy_interface), plat->bus_id);
++
++	return plat;
++}
+ 
+ static int dwmac_generic_probe(struct platform_device *pdev)
+ {
+@@ -22,11 +122,20 @@
+ 	struct stmmac_resources stmmac_res;
+ 	int ret;
+ 
++#ifdef CONFIG_SPARC64
++	if (dwmac_generic_is_ft_amba_eth(pdev) && !pdev->dev.archdata.iommu)
++		return -EPROBE_DEFER;
++#endif
++
+ 	ret = stmmac_get_platform_resources(pdev, &stmmac_res);
+ 	if (ret)
+ 		return ret;
+ 
+-	if (pdev->dev.of_node) {
++	if (dwmac_generic_is_ft_amba_eth(pdev)) {
++		plat_dat = dwmac_generic_ft_amba_config(pdev, stmmac_res.mac);
++		if (IS_ERR(plat_dat))
++			return PTR_ERR(plat_dat);
++	} else if (pdev->dev.of_node) {
+ 		plat_dat = devm_stmmac_probe_config_dt(pdev, stmmac_res.mac);
+ 		if (IS_ERR(plat_dat)) {
+ 			dev_err(&pdev->dev, "dt configuration failed\n");
+@@ -60,14 +169,23 @@
+ 	{ .compatible = "snps,dwmac-4.00"},
+ 	{ .compatible = "snps,dwmac-4.10a"},
+ 	{ .compatible = "snps,dwmac"},
++	{ .compatible = "dwmac-amba"},
++	{ .type = "network", .compatible = "eth"},
+ 	{ .compatible = "snps,dwxgmac-2.10"},
+ 	{ .compatible = "snps,dwxgmac"},
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, dwmac_generic_match);
+ 
++static const struct platform_device_id dwmac_generic_ids[] = {
++	{ "dwmac-amba", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(platform, dwmac_generic_ids);
++
+ static struct platform_driver dwmac_generic_driver = {
+ 	.probe  = dwmac_generic_probe,
++	.id_table = dwmac_generic_ids,
+ 	.driver = {
+ 		.name           = STMMAC_RESOURCE_NAME,
+ 		.pm		= &stmmac_pltfr_pm_ops,
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac_platform.c
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac_platform.c
+@@ -738,6 +738,12 @@
+ 	 * probe if needed before we went too far with resource allocation.
+ 	 */
+ 	stmmac_res->irq = platform_get_irq_byname(pdev, "macirq");
++	/* FT PROM supplies a single unnamed MAC IRQ. Keep the fallback local. */
++	if (stmmac_res->irq < 0 && stmmac_res->irq != -EPROBE_DEFER &&
++	    pdev->dev.of_node && pdev->dev.of_node->parent &&
++	    of_device_is_compatible(pdev->dev.of_node->parent, "FT,sun4v-amba") &&
++	    of_device_is_compatible(pdev->dev.of_node, "eth"))
++		stmmac_res->irq = platform_get_irq(pdev, 0);
+ 	if (stmmac_res->irq < 0)
+ 		return stmmac_res->irq;
+ 
+--- /dev/null
++++ b/drivers/tty/serial/8250/8250_ft_amba.c
+@@ -0,0 +1,139 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * FT AMBA UART wrapper.
++ *
++ * Reverse-engineering of the vendor 2.6.32 FT kernel shows:
++ * - the probe path ends in serial8250_register_port()
++ * - the UART uses 32-bit big-endian MMIO
++ * - regshift is 2
++ * - the fallback uartclk is 166000000
++ *
++ * Bind by platform-device name so the driver can work even if the node
++ * only exposes the vendor "amba-uart" name and lacks a standard 8250
++ * compatible string.
++ */
++
++#include <linux/ioport.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_device.h>
++#include <linux/platform_device.h>
++#include <linux/serial_8250.h>
++#include <linux/slab.h>
++
++#define FT_AMBA_UART_CLK	166000000U
++#define FT_AMBA_UART_FIFO	16
++#define FT_AMBA_UART_REGSHIFT	2
++
++static bool ft_amba_parent_is_ft_bus(struct device_node *np)
++{
++	return np && np->parent &&
++	       of_device_is_compatible(np->parent, "FT,sun4v-amba");
++}
++
++struct ft_amba_uart {
++	int line;
++};
++
++static void ft_amba_uart_unregister(void *data)
++{
++	struct ft_amba_uart *uart = data;
++
++	if (uart->line >= 0)
++		serial8250_unregister_port(uart->line);
++}
++
++static int ft_amba_uart_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node;
++	struct ft_amba_uart *uart;
++	struct uart_8250_port up = { };
++	struct resource *res;
++	u32 val;
++	int irq;
++
++	if (!ft_amba_parent_is_ft_bus(np))
++		return -ENODEV;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -EINVAL;
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	uart = devm_kzalloc(dev, sizeof(*uart), GFP_KERNEL);
++	if (!uart)
++		return -ENOMEM;
++
++	uart->line = -1;
++
++	up.port.dev = dev;
++	up.port.mapbase = res->start;
++	up.port.mapsize = resource_size(res);
++	up.port.irq = irq;
++	up.port.type = PORT_16550A;
++	up.port.flags = UPF_BOOT_AUTOCONF | UPF_FIXED_PORT |
++			UPF_FIXED_TYPE | UPF_IOREMAP;
++	up.port.iotype = UPIO_MEM32BE;
++	up.port.regshift = FT_AMBA_UART_REGSHIFT;
++	up.port.uartclk = FT_AMBA_UART_CLK;
++	up.port.fifosize = FT_AMBA_UART_FIFO;
++
++	if (np) {
++		if (!of_property_read_u32(np, "clock-frequency", &val))
++			up.port.uartclk = val;
++
++		if (!of_property_read_u32(np, "fifo-size", &val))
++			up.port.fifosize = val;
++
++		if (!of_property_read_u32(np, "reg-shift", &val))
++			up.port.regshift = val;
++
++		if (!of_property_read_u32(np, "reg-io-width", &val) && val == 4)
++			up.port.iotype = of_property_read_bool(np, "big-endian") ?
++					 UPIO_MEM32BE : UPIO_MEM32;
++	}
++
++	uart->line = serial8250_register_8250_port(&up);
++	if (uart->line < 0)
++		return uart->line;
++
++	dev_info(dev,
++		 "registered FT AMBA UART as ttyS%d, irq %d, clock %u, resource %pr\n",
++		 uart->line, irq, up.port.uartclk, res);
++
++	platform_set_drvdata(pdev, uart);
++
++	return devm_add_action_or_reset(dev, ft_amba_uart_unregister, uart);
++}
++
++static const struct of_device_id ft_amba_uart_of_match[] = {
++	{ .name = "amba-uart" },
++	{ .compatible = "ft,amba-uart" },
++	{ .compatible = "amba-uart" },
++	{ .type = "serial", .compatible = "serial" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ft_amba_uart_of_match);
++
++static const struct platform_device_id ft_amba_uart_platform_ids[] = {
++	{ "amba-uart", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(platform, ft_amba_uart_platform_ids);
++
++static struct platform_driver ft_amba_uart_driver = {
++	.probe = ft_amba_uart_probe,
++	.id_table = ft_amba_uart_platform_ids,
++	.driver = {
++		.name = "amba-uart",
++		.of_match_table = ft_amba_uart_of_match,
++	},
++};
++module_platform_driver(ft_amba_uart_driver);
++
++MODULE_DESCRIPTION("FT AMBA 8250 serial wrapper");
++MODULE_LICENSE("GPL");
+--- a/drivers/tty/serial/8250/Kconfig
++++ b/drivers/tty/serial/8250/Kconfig
+@@ -608,3 +608,9 @@
+ 
+ config SERIAL_8250_DWLIB
+ 	bool
++
++config SERIAL_8250_FT_AMBA
++	tristate "FT AMBA 8250 serial wrapper"
++	depends on SERIAL_8250 && OF && FT_SUN4V_AMBA
++	help
++	  Bind FT-1000A amba-uart PROM nodes to the upstream 8250 core.
+--- a/drivers/tty/serial/8250/Makefile
++++ b/drivers/tty/serial/8250/Makefile
+@@ -34,6 +34,7 @@
+ obj-$(CONFIG_SERIAL_8250_EXAR_ST16C554)	+= 8250_exar_st16c554.o
+ obj-$(CONFIG_SERIAL_8250_FOURPORT)	+= 8250_fourport.o
+ obj-$(CONFIG_SERIAL_8250_FSL)		+= 8250_fsl.o
++obj-$(CONFIG_SERIAL_8250_FT_AMBA)	+= 8250_ft_amba.o
+ obj-$(CONFIG_SERIAL_8250_HP300)		+= 8250_hp300.o
+ obj-$(CONFIG_SERIAL_8250_HUB6)		+= 8250_hub6.o
+ obj-$(CONFIG_SERIAL_8250_INGENIC)	+= 8250_ingenic.o
+--- a/drivers/video/fbdev/Kconfig
++++ b/drivers/video/fbdev/Kconfig
+@@ -1775,6 +1775,20 @@
+ 	  Configuration re: surface address, size, and format must be provided
+ 	  through device tree, or plain old platform data.
+ 
++config FB_FT1000A_VIVANTE
++	tristate "FT-1000A experimental Vivante framebuffer"
++	depends on FB && OF && FT_SUN4V_AMBA
++	select FB_SYSMEM_HELPERS
++	help
++	  Experimental fbdev driver for the Vivante display block found in the
++	  Galaxy FT-1000A vendor kernel. This is based on binary analysis of
++	  the vendor 2.6.32 vivantefb driver and is intended only for early
++	  serial-debug-assisted bring-up.
++
++	  The driver registers a fixed 1024x768x32 framebuffer and programs
++	  the recovered scanout address/stride registers. The CH7034 display
++	  bridge programming used by the vendor kernel is not complete yet.
++
+ config FB_SSD1307
+ 	tristate "Solomon SSD1307 framebuffer support"
+ 	depends on FB && I2C
+--- a/drivers/video/fbdev/Makefile
++++ b/drivers/video/fbdev/Makefile
+@@ -121,6 +121,7 @@
+ obj-$(CONFIG_FB_OF)               += offb.o
+ obj-$(CONFIG_FB_SSD1307)	  += ssd1307fb.o
+ obj-$(CONFIG_FB_SIMPLE)           += simplefb.o
++obj-$(CONFIG_FB_FT1000A_VIVANTE)  += ft1000a-vivantefb.o
+ 
+ # the test framebuffer is last
+ obj-$(CONFIG_FB_VIRTUAL)          += vfb.o
+--- /dev/null
++++ b/drivers/video/fbdev/ft1000a-vivantefb.c
+@@ -0,0 +1,327 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Experimental FT-1000A Vivante framebuffer.
++ *
++ * This is a narrow early-bring-up port reconstructed from the Galaxy
++ * FT-1000A vendor 2.6.32 vivantefb binary. The vendor driver used a fixed
++ * 1024x768x32 mode, allocated DMA scanout memory, programmed the display
++ * controller with the scanout base/stride/timing registers. Recovered logs
++ * and set_ch703x_pll disassembly indicate that mode setup reused firmware
++ * bridge/clock state. This driver does likewise; bridge reinitialization
++ * and other modes are not implemented.
++ */
++
++#include <linux/dma-mapping.h>
++#include <linux/fb.h>
++#include <linux/io.h>
++#include <linux/sizes.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++
++#define FT_VIVANTE_NAME			"vivantefb"
++#define FT_VIVANTE_XRES			1024
++#define FT_VIVANTE_YRES			768
++#define FT_VIVANTE_BPP			32
++#define FT_VIVANTE_STRIDE		(FT_VIVANTE_XRES * (FT_VIVANTE_BPP / 8))
++#define FT_VIVANTE_FB_SIZE		(FT_VIVANTE_STRIDE * FT_VIVANTE_YRES)
++
++/*
++ * Recovered from vivantefb_probe()/vivantefb_set_par(). The vendor driver
++ * accesses the block with SPARC physical-bypass loads/stores; on a modern
++ * kernel we use an OF resource when firmware provides one and keep the
++ * recovered physical base only as a last-ditch bring-up fallback.
++ */
++#define FT_VIVANTE_FALLBACK_REGS	0x8d01000000ULL
++#define FT_VIVANTE_FALLBACK_REGS_SIZE	SZ_64K
++
++#define FT_VIVANTE_CTRL_PREPARE		0x00100004
++#define FT_VIVANTE_CTRL_ENABLE		0x00100104
++
++struct ft_vivantefb {
++	struct device *dev;
++	void __iomem *regs;
++	bool regs_from_fallback;
++	void *fb_virt;
++	dma_addr_t fb_dma;
++	size_t fb_size;
++	u32 palette[16];
++};
++
++static inline void ft_vivante_writel(struct ft_vivantefb *par, u32 val,
++				     u32 reg)
++{
++	iowrite32(val, par->regs + reg);
++	(void)ioread32(par->regs + reg);
++}
++
++/* Evidence: vendor 0x7e71ac..0x7e72cc and 0x750530..0x750728.
++ * ASI_PHYS_BYPASS_EC_E_L is little endian; channels are 0x1240/0x1250.
++ * 0x1400/0x1420 are timing registers, NOT framebuffer addresses.
++ */
++static bool enable;
++module_param(enable, bool, 0400);
++MODULE_PARM_DESC(enable, "Opt in to unverified FT1000A scanout programming");
++static bool allow_fixed_mmio;
++module_param(allow_fixed_mmio, bool, 0400);
++MODULE_PARM_DESC(allow_fixed_mmio, "Allow recovered 0x8d01000000 MMIO if PROM lacks reg");
++
++static void ft_vivante_program(struct fb_info *info)
++{
++ struct ft_vivantefb *par = info->par;
++ const struct fb_var_screeninfo *v = &info->var;
++ u32 hs = v->xres + v->right_margin, he = hs + v->hsync_len;
++ u32 vs = v->yres + v->lower_margin, ve = vs + v->vsync_len;
++ u32 ht = he + v->left_margin, vt = ve + v->upper_margin;
++ u32 off;
++ for (off = 0x1240; off < 0x1260; off += 0x10) {
++  ft_vivante_writel(par, 0x00100000, off);
++  ft_vivante_writel(par, 0, off + 0x120);
++  ft_vivante_writel(par, 0, off + 0x140);
++  ft_vivante_writel(par, 0, off + 0x160);
++  ft_vivante_writel(par, 0x80001311, off + 0x180);
++  ft_vivante_writel(par, 0, off + 0x1a0);
++  ft_vivante_writel(par, 0, off + 0x60);
++  ft_vivante_writel(par, lower_32_bits(par->fb_dma), off + 0x20);
++  ft_vivante_writel(par, lower_32_bits(par->fb_dma), off + 0x340);
++  ft_vivante_writel(par, FT_VIVANTE_CTRL_PREPARE, off);
++  ft_vivante_writel(par, info->fix.line_length, off + 0x40);
++  ft_vivante_writel(par, (ht << 16) | v->xres, off + 0x1c0);
++  ft_vivante_writel(par, 0x40000000 | (he << 16) | hs, off + 0x1e0);
++  ft_vivante_writel(par, (vt << 16) | v->yres, off + 0x240);
++  ft_vivante_writel(par, 0x40000000 | (ve << 16) | vs, off + 0x260);
++  ft_vivante_writel(par, FT_VIVANTE_CTRL_ENABLE, off);
++ }
++}
++
++static int ft_vivantefb_check_var(struct fb_var_screeninfo *var,
++				  struct fb_info *info)
++{
++	var->xres = FT_VIVANTE_XRES;
++	var->yres = FT_VIVANTE_YRES;
++	var->xres_virtual = FT_VIVANTE_XRES;
++	var->yres_virtual = FT_VIVANTE_YRES;
++	var->xoffset = 0;
++	var->yoffset = 0;
++	var->bits_per_pixel = FT_VIVANTE_BPP;
++	var->grayscale = 0;
++	var->red.offset = 16;
++	var->red.length = 8;
++	var->green.offset = 8;
++	var->green.length = 8;
++	var->blue.offset = 0;
++	var->blue.length = 8;
++	var->transp.offset = 0;
++	var->transp.length = 0;
++	var->red.msb_right = 0;
++	var->green.msb_right = 0;
++	var->blue.msb_right = 0;
++	var->transp.msb_right = 0;
++	var->activate = FB_ACTIVATE_NOW;
++	var->height = -1;
++	var->width = -1;
++	var->pixclock = 15384;
++	var->left_margin = 152;
++	var->right_margin = 48;
++	var->upper_margin = 23;
++	var->lower_margin = 3;
++	var->hsync_len = 104;
++	var->vsync_len = 4;
++	var->vmode = FB_VMODE_NONINTERLACED;
++
++	return 0;
++}
++
++static int ft_vivantefb_set_par(struct fb_info *info)
++{
++	info->fix.line_length = FT_VIVANTE_STRIDE;
++	ft_vivante_program(info);
++
++	return 0;
++}
++
++static int ft_vivantefb_setcolreg(u_int regno, u_int red, u_int green,
++				  u_int blue, u_int transp,
++				  struct fb_info *info)
++{
++	u32 *pal = info->pseudo_palette;
++	u32 value;
++
++	if (regno >= 16)
++		return -EINVAL;
++
++	value = ((red >> 8) << info->var.red.offset) |
++		((green >> 8) << info->var.green.offset) |
++		((blue >> 8) << info->var.blue.offset);
++	pal[regno] = value;
++
++	return 0;
++}
++
++static int ft_vivantefb_mmap(struct fb_info *info, struct vm_area_struct *vma)
++{
++	struct ft_vivantefb *par = info->par;
++
++	return dma_mmap_wc(info->device, vma, par->fb_virt, par->fb_dma,
++			   par->fb_size);
++}
++
++static const struct fb_ops ft_vivantefb_ops = {
++	.owner		= THIS_MODULE,
++	__FB_DEFAULT_DMAMEM_OPS_RDWR,
++	.fb_check_var	= ft_vivantefb_check_var,
++	.fb_set_par	= ft_vivantefb_set_par,
++	.fb_setcolreg	= ft_vivantefb_setcolreg,
++	__FB_DEFAULT_DMAMEM_OPS_DRAW,
++	.fb_mmap	= ft_vivantefb_mmap,
++};
++
++static void ft_vivantefb_release(struct device *dev, void *res)
++{
++	struct fb_info *info = *(struct fb_info **)res;
++	struct ft_vivantefb *par;
++
++	if (!info)
++		return;
++
++	par = info->par;
++	if (par) {
++		if (par->regs) {
++			ft_vivante_writel(par, FT_VIVANTE_CTRL_PREPARE, 0x1240);
++			ft_vivante_writel(par, FT_VIVANTE_CTRL_PREPARE, 0x1250);
++			iounmap(par->regs);
++		}
++		if (par->fb_virt)
++			dma_free_wc(dev, par->fb_size, par->fb_virt,
++				    par->fb_dma);
++	}
++
++	framebuffer_release(info);
++}
++
++static int ft_vivantefb_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ft_vivantefb *par;
++	struct fb_info **managed_info;
++	struct fb_info *info;
++	struct resource *res;
++	int ret;
++
++	if (!enable)
++		return -ENODEV;
++	if (!dev->of_node || !dev->of_node->parent ||
++	    !of_device_is_compatible(dev->of_node->parent, "FT,sun4v-amba"))
++		return -ENODEV;
++	if (!pdev->dev.archdata.iommu)
++		return -EPROBE_DEFER;
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	managed_info = devres_alloc(ft_vivantefb_release,
++				    sizeof(*managed_info), GFP_KERNEL);
++	if (!managed_info)
++		return -ENOMEM;
++
++	info = framebuffer_alloc(sizeof(*par), dev);
++	if (!info) {
++		devres_free(managed_info);
++		return -ENOMEM;
++	}
++
++	*managed_info = info;
++	devres_add(dev, managed_info);
++
++	par = info->par;
++	par->dev = dev;
++	par->fb_size = FT_VIVANTE_FB_SIZE;
++
++	info->fbops = &ft_vivantefb_ops;
++	info->device = dev;
++	info->screen_size = par->fb_size;
++	info->pseudo_palette = par->palette;
++	info->flags = FBINFO_VIRTFB;
++
++	strscpy(info->fix.id, FT_VIVANTE_NAME, sizeof(info->fix.id));
++	info->fix.type = FB_TYPE_PACKED_PIXELS;
++	info->fix.visual = FB_VISUAL_TRUECOLOR;
++	info->fix.smem_len = par->fb_size;
++	info->fix.line_length = FT_VIVANTE_STRIDE;
++	info->fix.accel = FB_ACCEL_NONE;
++
++	info->var.xres = FT_VIVANTE_XRES;
++	info->var.yres = FT_VIVANTE_YRES;
++	info->var.xres_virtual = FT_VIVANTE_XRES;
++	info->var.yres_virtual = FT_VIVANTE_YRES;
++	info->var.bits_per_pixel = FT_VIVANTE_BPP;
++	ft_vivantefb_check_var(&info->var, info);
++
++	par->fb_virt = dma_alloc_wc(dev, par->fb_size, &par->fb_dma,
++				    GFP_KERNEL);
++	if (!par->fb_virt)
++		return -ENOMEM;
++
++	memset(par->fb_virt, 0, par->fb_size);
++	info->screen_base = par->fb_virt;
++	info->fix.smem_start = par->fb_dma;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (res) {
++		if (resource_size(res) < 0x1600)
++			return -EINVAL;
++		par->regs = ioremap(res->start, resource_size(res));
++		if (!par->regs)
++			return -ENOMEM;
++	} else {
++		if (!allow_fixed_mmio)
++			return -ENODEV;
++		par->regs = ioremap(FT_VIVANTE_FALLBACK_REGS,
++				    FT_VIVANTE_FALLBACK_REGS_SIZE);
++		par->regs_from_fallback = true;
++		if (!par->regs)
++			return -ENOMEM;
++	}
++
++	ft_vivante_program(info);
++
++	ret = devm_register_framebuffer(dev, info);
++	if (ret)
++		return ret;
++
++	platform_set_drvdata(pdev, info);
++	dev_info(dev,
++		 "registered experimental %ux%u-%u framebuffer at dma %pad%s\n",
++		 FT_VIVANTE_XRES, FT_VIVANTE_YRES, FT_VIVANTE_BPP,
++		 &par->fb_dma,
++		 par->regs_from_fallback ? " using fallback MMIO base" : "");
++	dev_info(dev,
++		 "CH7034 bridge programming is not implemented; display output depends on firmware state\n");
++
++	return 0;
++}
++
++static const struct of_device_id ft_vivantefb_of_match[] = {
++	/* Vendor log: /amba@400/display@20,72656783; parent checked in probe. */
++	{ .name = "display" },
++	{ .name = "vivantefb" },
++	{ .compatible = "ft,vivantefb" },
++	{ .compatible = "vivantefb" },
++	{ .type = "display", .compatible = "gpu" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ft_vivantefb_of_match);
++
++static struct platform_driver ft_vivantefb_driver = {
++	.probe = ft_vivantefb_probe,
++	.driver = {
++		.name = FT_VIVANTE_NAME,
++		.of_match_table = ft_vivantefb_of_match,
++	},
++};
++module_platform_driver(ft_vivantefb_driver);
++
++MODULE_DESCRIPTION("Experimental FT-1000A Vivante framebuffer");
++MODULE_LICENSE("GPL");

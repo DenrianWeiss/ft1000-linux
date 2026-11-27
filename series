@@ -1,0 +1,5 @@
+0001-sparc-ft-platform-linux-7.3.patch
+0002-sparc64-stack32.patch
+0003-ft-framebuffer-stage-logging.patch
+0004-ft-display-dc-window.patch
+0005-ft-display-ram-mmap.patch

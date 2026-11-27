@@ -1,0 +1,47 @@
+--- a/drivers/video/fbdev/ft1000a-vivantefb.c
++++ b/drivers/video/fbdev/ft1000a-vivantefb.c
+@@ -16,6 +16,7 @@
+ #include <linux/io.h>
+ #include <linux/sizes.h>
+ #include <linux/module.h>
++#include <linux/mm.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+@@ -170,9 +171,33 @@
+ static int ft_vivantefb_mmap(struct fb_info *info, struct vm_area_struct *vma)
+ {
+ 	struct ft_vivantefb *par = info->par;
+-
+-	return dma_mmap_wc(info->device, vma, par->fb_virt, par->fb_dma,
+-			   par->fb_size);
++	unsigned long npages = par->fb_size >> PAGE_SHIFT;
++	unsigned long offset = vma_start_pgoff(vma), pfn;
++	int ret;
++
++	if (offset >= npages || vma_pages(vma) > npages - offset)
++		return -EINVAL;
++	if (dma_can_mmap(par->dev))
++		return dma_mmap_wc(par->dev, vma, par->fb_virt,
++				   par->fb_dma, par->fb_size);
++
++	/*
++	 * sun4v returns page_address() of an alloc_pages_node() allocation,
++	 * but its DMA ops have no mmap callback. Map the contiguous CPU RAM
++	 * PFNs, never the device's IOMMU/DVMA address. Keep normal RAM page
++	 * protection, matching the kernel alias. Limit mapping to fb_size,
++	 * not the (possibly larger) power-of-two backing allocation.
++	 */
++	if (!virt_addr_valid(par->fb_virt) ||
++	    !virt_addr_valid((char *)par->fb_virt + par->fb_size - 1))
++		return -ENXIO;
++	pfn = page_to_pfn(virt_to_page(par->fb_virt));
++	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
++	ret = remap_pfn_range(vma, vma->vm_start, pfn + offset,
++			      vma->vm_end - vma->vm_start, vma->vm_page_prot);
++	dev_info(par->dev, "FBDBG RAM mmap offset=%lu pages=%lu ret=%d\n",
++		 offset, vma_pages(vma), ret);
++	return ret;
+ }
+ 
+ static const struct fb_ops ft_vivantefb_ops = {

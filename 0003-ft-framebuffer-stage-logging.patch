@@ -1,0 +1,139 @@
+Subject: [PATCH] fbdev: add FT scanout bring-up stage logging
+
+Diagnostic only: preserve MMIO access order and readback count.
+
+--- a/drivers/video/fbdev/ft1000a-vivantefb.c
++++ b/drivers/video/fbdev/ft1000a-vivantefb.c
+@@ -52,8 +52,13 @@
+ static inline void ft_vivante_writel(struct ft_vivantefb *par, u32 val,
+ 				     u32 reg)
+ {
++	u32 readback;
++
++	dev_info(par->dev, "FBDBG write begin reg=%#x value=%#x\n", reg, val);
+ 	iowrite32(val, par->regs + reg);
+-	(void)ioread32(par->regs + reg);
++	dev_info(par->dev, "FBDBG write done reg=%#x; readback begin\n", reg);
++	readback = ioread32(par->regs + reg);
++	dev_info(par->dev, "FBDBG readback done reg=%#x value=%#x\n", reg, readback);
+ }
+ 
+ /* Evidence: vendor 0x7e71ac..0x7e72cc and 0x750530..0x750728.
+@@ -75,6 +80,7 @@
+  u32 vs = v->yres + v->lower_margin, ve = vs + v->vsync_len;
+  u32 ht = he + v->left_margin, vt = ve + v->upper_margin;
+  u32 off;
++ dev_info(par->dev, "FBDBG program begin dma=%pad\n", &par->fb_dma);
+  for (off = 0x1240; off < 0x1260; off += 0x10) {
+   ft_vivante_writel(par, 0x00100000, off);
+   ft_vivante_writel(par, 0, off + 0x120);
+@@ -93,6 +99,7 @@
+   ft_vivante_writel(par, 0x40000000 | (ve << 16) | vs, off + 0x260);
+   ft_vivante_writel(par, FT_VIVANTE_CTRL_ENABLE, off);
+  }
++ dev_info(par->dev, "FBDBG program done\n");
+ }
+ 
+ static int ft_vivantefb_check_var(struct fb_var_screeninfo *var,
+@@ -186,15 +193,19 @@
+ 		return;
+ 
+ 	par = info->par;
++	dev_info(dev, "FBDBG release begin\n");
+ 	if (par) {
+ 		if (par->regs) {
+ 			ft_vivante_writel(par, FT_VIVANTE_CTRL_PREPARE, 0x1240);
+ 			ft_vivante_writel(par, FT_VIVANTE_CTRL_PREPARE, 0x1250);
+ 			iounmap(par->regs);
+ 		}
+-		if (par->fb_virt)
++		if (par->fb_virt) {
++			dev_info(dev, "FBDBG dma_free_wc begin\n");
+ 			dma_free_wc(dev, par->fb_size, par->fb_virt,
+ 				    par->fb_dma);
++			dev_info(dev, "FBDBG dma_free_wc done\n");
++		}
+ 	}
+ 
+ 	framebuffer_release(info);
+@@ -209,6 +220,8 @@
+ 	struct resource *res;
+ 	int ret;
+ 
++	dev_info(dev, "FBDBG probe enter enable=%d fixed_mmio=%d\n",
++		 enable, allow_fixed_mmio);
+ 	if (!enable)
+ 		return -ENODEV;
+ 	if (!dev->of_node || !dev->of_node->parent ||
+@@ -217,10 +230,13 @@
+ 	if (!pdev->dev.archdata.iommu)
+ 		return -EPROBE_DEFER;
+ 
++	dev_info(dev, "FBDBG DMA mask begin\n");
+ 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	dev_info(dev, "FBDBG DMA mask done ret=%d\n", ret);
+ 	if (ret)
+ 		return ret;
+ 
++	dev_info(dev, "FBDBG framebuffer metadata allocation begin\n");
+ 	managed_info = devres_alloc(ft_vivantefb_release,
+ 				    sizeof(*managed_info), GFP_KERNEL);
+ 	if (!managed_info)
+@@ -238,6 +254,7 @@
+ 	par = info->par;
+ 	par->dev = dev;
+ 	par->fb_size = FT_VIVANTE_FB_SIZE;
++	dev_info(dev, "FBDBG framebuffer metadata ready\n");
+ 
+ 	info->fbops = &ft_vivantefb_ops;
+ 	info->device = dev;
+@@ -259,27 +276,39 @@
+ 	info->var.bits_per_pixel = FT_VIVANTE_BPP;
+ 	ft_vivantefb_check_var(&info->var, info);
+ 
++	dev_info(dev, "FBDBG dma_alloc_wc begin bytes=%zu\n", par->fb_size);
+ 	par->fb_virt = dma_alloc_wc(dev, par->fb_size, &par->fb_dma,
+ 				    GFP_KERNEL);
++	dev_info(dev, "FBDBG dma_alloc_wc returned success=%d dma=%pad\n",
++		 !!par->fb_virt, &par->fb_dma);
+ 	if (!par->fb_virt)
+ 		return -ENOMEM;
+ 
++	dev_info(dev, "FBDBG framebuffer clear begin\n");
+ 	memset(par->fb_virt, 0, par->fb_size);
++	dev_info(dev, "FBDBG framebuffer clear done\n");
+ 	info->screen_base = par->fb_virt;
+ 	info->fix.smem_start = par->fb_dma;
+ 
++	dev_info(dev, "FBDBG MMIO resource lookup begin\n");
+ 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+ 	if (res) {
++		dev_info(dev, "FBDBG MMIO resource %pr\n", res);
+ 		if (resource_size(res) < 0x1600)
+ 			return -EINVAL;
++		dev_info(dev, "FBDBG ioremap begin\n");
+ 		par->regs = ioremap(res->start, resource_size(res));
++		dev_info(dev, "FBDBG ioremap done success=%d\n", !!par->regs);
+ 		if (!par->regs)
+ 			return -ENOMEM;
+ 	} else {
++		dev_info(dev, "FBDBG no MMIO resource; fallback allowed=%d\n", allow_fixed_mmio);
+ 		if (!allow_fixed_mmio)
+ 			return -ENODEV;
++		dev_info(dev, "FBDBG fallback ioremap begin\n");
+ 		par->regs = ioremap(FT_VIVANTE_FALLBACK_REGS,
+ 				    FT_VIVANTE_FALLBACK_REGS_SIZE);
++		dev_info(dev, "FBDBG fallback ioremap done success=%d\n", !!par->regs);
+ 		par->regs_from_fallback = true;
+ 		if (!par->regs)
+ 			return -ENOMEM;
+@@ -287,7 +316,9 @@
+ 
+ 	ft_vivante_program(info);
+ 
++	dev_info(dev, "FBDBG register_framebuffer begin\n");
+ 	ret = devm_register_framebuffer(dev, info);
++	dev_info(dev, "FBDBG register_framebuffer done ret=%d\n", ret);
+ 	if (ret)
+ 		return ret;
+ 
